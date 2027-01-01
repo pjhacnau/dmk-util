@@ -21,7 +21,9 @@ A series of classes to hold the contents of disk images.
 (JV1, JV3, DMK, HARD, NOTSUPP) = range(5)
 
 from collections import namedtuple
+import io
 import logging
+import os
 from os import path
 import string
 import struct
@@ -48,7 +50,7 @@ def determine_format(filename):
     """
 
     flen = path.getsize(filename)
-    if flen <= JV1_Image.TRACKS * 40:
+    if flen == JV1_Image.TRACKS * JV1_Image.TRACK_SIZE:
         return JV1
 
     with open(filename, 'rb') as f:
@@ -84,13 +86,57 @@ class FormatError(Exception):
 
 class Image(object):
 
-    def __init__(self, format, f):
+    def __init__(self, format, filename=None, mode='r', image:io.BytesIO=None):
+        """
+        Base constructor of a disk image.  This will either:
+
+          - read the contents of the supplied file into a BytesIO buffer, or
+          - use the BytesIO buffer provided in image for that purpose.
+
+        Using a BytesIO buffer allows for in-memory modification without
+        affecting the on-disk image, and starting with no on-disk image.
+        """
+        binary_mode = 'rb' if mode == 'r' else 'r+b'
         self._format = format
-        self._file = f
-        self._geo = None
+        self._path = filename
+        self._mode = mode
+        self._writable = any(flag in mode for flag in ('+', 'w', 'a'))
+        if image is not None:
+            self._file = image
+        else:
+            with open(filename, binary_mode) as f:
+                self._file = io.BytesIO(f.read())
+                self._geo = None
 
     def format(self):
         return self._format
+
+    @property
+    def writable(self):
+        return self._writable
+
+    @property
+    def filename(self):
+        return self._path
+
+    def ensure_writable(self):
+        if not self._writable:
+            raise PermissionError("image was opened read-only")
+
+    def write_sector(self, track, sector, data):
+        raise NotImplementedError
+
+    def to_bytes(self):
+        return self._file.getvalue()
+
+    def close(self):
+        if not self._file.closed:
+            self._file.close()
+
+    def _write_at(self, offset, data):
+        self.ensure_writable()
+        self._file.seek(offset, 0)
+        self._file.write(data)
 
     def _setGeometry(self, g):
         self._geo = g
@@ -121,8 +167,8 @@ class JV1_Image(Image):
     SECTORS_PER_TRACK = 10
     SECTOR_SIZE = 256
     TRACK_SIZE = SECTORS_PER_TRACK * SECTOR_SIZE
-    def __init__(self, f):
-        Image.__init__(self, 'JV1', f)
+    def __init__(self, filename=None, mode='r'):
+        Image.__init__(self, 'JV1', filename, mode)
         Image._setGeometry(self, Geometry(JV1_Image.SIDES,
                                           JV1_Image.TRACKS))
 
@@ -141,6 +187,13 @@ class JV1_Image(Image):
             (sector * JV1_Image.SECTOR_SIZE)
         self._file.seek(offset)
         return self._file.read(JV1_Image.SECTOR_SIZE)
+
+    def write_sector(self, track, sector, data):
+        if len(data) != JV1_Image.SECTOR_SIZE:
+            raise ValueError("sector data must be 256 bytes")
+        offset = (track * JV1_Image.TRACK_SIZE) + \
+            (sector * JV1_Image.SECTOR_SIZE)
+        self._write_at(offset, data)
 
 class JV3_Image(Image):
     """
@@ -178,13 +231,13 @@ class JV3_Image(Image):
         """
         return index * JV3_Image.HEADER_SIZE
 
-    def __init__(self, f, use_f8 = False):
-        Image.__init__(self, 'JV3', f)
-        f.seek(0, 0)
+    def __init__(self, use_f8 = False, filename=None, mode='r'):
+        Image.__init__(self, 'JV3', filename, mode)
+        self._file.seek(0, 0)
         #
         # Ok
         #
-        headers = f.read(self.HEADER_ARRAY)
+        headers = self._file.read(self.HEADER_ARRAY)
         self._headers = list()
         lastTrack = 0
         lastSector = 0
@@ -193,12 +246,13 @@ class JV3_Image(Image):
             idx = self.iToO(i)
             idx_1 = self.iToO(i + 1)
             header = JV3_Image.Header._make(struct.unpack('BBB', headers[idx:idx_1]))
-            if header.track > lastTrack:
-                lastTrack = header.track
-            if header.sector > lastSector:
-                lastSector = header.sector
-            if (header.flags != 0xff) and (header.flags & 0x10) != 0:
-                sides = 2
+            if header.flags != 0xff:
+                if header.track > lastTrack:
+                    lastTrack = header.track
+                if header.sector > lastSector:
+                    lastSector = header.sector
+                if (header.flags & 0x10) != 0:
+                    sides = 2
 
             self._headers.append(header)
 
@@ -232,7 +286,7 @@ class JV3_Image(Image):
             i += 1
             sz += self._sec_size(h, self._use_f8)
 
-        if i == 2901:
+        if i == len(self._headers):
             return None
 
         #print ("t {} s {} at entry {} flags {:x}".format(track, sector, i, f))
@@ -243,6 +297,24 @@ class JV3_Image(Image):
         else:
             self._file.seek((self.HEADER_ARRAY + 1) + sz, 0)
             return self._file.read(this_sz)
+
+    def _sector_data_offset(self, track, sector):
+        offset = 0
+        for h in self._headers:
+            if (h.track == track) and (h.sector == sector):
+                return (self.HEADER_ARRAY + 1) + offset, self._sec_size(h, self._use_f8)
+            if h.flags != 0xff:
+                offset += self._sec_size(h, self._use_f8)
+        return None
+
+    def write_sector(self, track, sector, data):
+        location = self._sector_data_offset(track, sector)
+        if location is None:
+            raise KeyError("sector {}:{} not found".format(track, sector))
+        offset, size = location
+        if len(data) != size:
+            raise ValueError("sector data must be {} bytes".format(size))
+        self._write_at(offset, data)
     def read_track(self, track):
         """
         Read all sectors from a specified track.
@@ -278,7 +350,7 @@ class JV3_Image(Image):
                     'side': 1 if (h.flags & self.FLAG_SIDE) else 0,
                     'has_error': (h.flags & self.FLAG_ERROR) != 0,
                     'encrypted': (h.flags & self.FLAG_ENCRYPTED) != 0,
-                    'sector_size': self._sec_size(h),
+                    'sector_size': self._sec_size(h, self._use_f8),
                     'header_index': i,
                     'size_code': h.flags & self.FLAG_SIZE_MASK,
                     'dam_type': 'FB' if (h.flags & self.FLAG_DAM) else 'F8',
@@ -392,10 +464,44 @@ http://cpmarchives.classiccmp.org//trs80/mirrors/www.discover-net.net/~dmkeil/tr
         return cls.Header._make(struct.unpack(cls.HDRSTR,
                                               f.read(cls.VDISK_HDR)))
 
-    def __init__(self, f):
-        Image.__init__(self, 'DMK', f)
-        f.seek(0, 0)
-        hdr = DMK_Image.read_header(f)
+    @classmethod
+    def create_blank(cls, filename, tracks=40, sides=2,
+                     tracklen=0x1800):
+        """
+        Create an in-memory blank double-density DMK image.
+        """
+
+        if sides not in (1, 2):
+            raise ValueError("DMK images must have one or two sides")
+        header = struct.pack(cls.HDRSTR, 0, tracks, tracklen,
+                             cls.FLAG_SINGLE_SIDED if sides == 1 else 0,
+                             0)
+        image = bytearray(header)
+        for cylinder in range(tracks):
+            for side in range(sides):
+                track = bytearray(b'\x4e' * tracklen)
+                for sector in range(18):
+                    pointer = 0x100 + (sector * 0x140)
+                    track[sector * 2:sector * 2 + 2] = \
+                        pointer.to_bytes(2, 'little')
+                    track[pointer - 15:pointer] = bytes(12) + b'\xa1' * 3
+                    ident = bytes((0xfe, cylinder, side, sector, 1))
+                    track[pointer:pointer + 5] = ident
+                    track[pointer + 5:pointer + 7] = cls.crc16(
+                        b'\xa1' * 3 + ident).to_bytes(2, 'big')
+                    data_mark = pointer + 10
+                    track[pointer + 7:data_mark] = b'\xa1' * 3
+                    track[data_mark] = 0xfb
+                    track[data_mark + 1:data_mark + 257] = bytes(256)
+                    track[data_mark + 257:data_mark + 259] = cls.crc16(
+                        b'\xa1' * 3 + b'\xfb' + bytes(256)).to_bytes(2, 'big')
+                image.extend(track)
+        return cls(filename, 'w', io.BytesIO(bytes(image)))
+
+    def __init__(self, filename=None, mode='r', image:io.BytesIO=None):
+        Image.__init__(self, 'DMK', filename, mode, image)
+        self._file.seek(0, 0)
+        hdr = DMK_Image.read_header(self._file)
         self._wp = hdr.wp
         self._ntracks = hdr.tracks
         self._tracklen = hdr.tracklen
@@ -573,6 +679,35 @@ http://cpmarchives.classiccmp.org//trs80/mirrors/www.discover-net.net/~dmkeil/tr
 
         return track_data[data_offset:data_offset + sector_size]
 
+    @staticmethod
+    def crc16(data, crc=0xffff):
+        for byte in data:
+            crc ^= byte << 8
+            for _ in range(8):
+                if crc & 0x8000:
+                    crc = ((crc << 1) ^ 0x1021) & 0xffff
+                else:
+                    crc = (crc << 1) & 0xffff
+        return crc
+
+    def write_sector(self, tracknum, sector, data):
+        physical_track, physical_sector = self._sector_location(tracknum, sector)
+        track_data = bytearray(self._read_track(physical_track))
+        idam_list = self._parse_idam_list(track_data)
+        result = self._find_sector_data_offset(track_data, idam_list, physical_sector)
+        if result is None:
+            raise KeyError("sector {}:{} not found".format(tracknum, sector))
+        data_offset, sector_size = result
+        if sector_size != len(data):
+            raise ValueError("sector data must be {} bytes".format(sector_size))
+        track_base = self._trackstart + (physical_track * self._tracklen)
+        track_data[data_offset:data_offset + sector_size] = data
+        dam = track_data[data_offset - 1]
+        crc = self.crc16(bytes((0xa1, 0xa1, 0xa1, dam)) + bytes(data))
+        track_data[data_offset + sector_size:data_offset + sector_size + 2] = \
+            crc.to_bytes(2, 'big')
+        self._write_at(track_base, bytes(track_data))
+
     def list_sectors(self, tracknum):
         """
         List all sectors on a specified track.
@@ -628,7 +763,7 @@ http://cpmarchives.classiccmp.org//trs80/mirrors/www.discover-net.net/~dmkeil/tr
                     'sector_size': sector_info['sector_size'],
                     'crc': '0x{:04x}'.format(sector_info['crc']),
                     'file_offset': self._trackstart + (tracknum * self._tracklen) + idam['offset'],
-                    'data_offset': self._trackstart + (tracknum * self._tracklen) + idam['offset'] + 10
+                    'data_offset': self._trackstart + (tracknum * self._tracklen) + idam['offset'] + 11
                 }
 
         return None
@@ -767,10 +902,10 @@ class Hard_Image(Image):
     def read_header(cls, f) -> Header:
         return cls.Header._make(struct.unpack(cls.HDRSTR, f.read(cls.HLEN)))
 
-    def __init__(self, f):
-        Image.__init__(self, 'Hard', f)
-        f.seek(0, 0)
-        self._header = Hard_Image.read_header(f)
+    def __init__(self, filename=None, mode='r'):
+        Image.__init__(self, 'Hard', filename, mode)
+        self._file.seek(0, 0)
+        self._header = Hard_Image.read_header(self._file)
         Image._setGeometry(self, Geometry(1, self._header.cyl))
         self._sector_size = 256
         self._track_offset = self.HLEN
@@ -788,7 +923,7 @@ class Hard_Image(Image):
         if cylinder >= self._header.cyl:
             logger.warning("Attempt to read cylinder {} but only {} available".format(cylinder, self._header.cyl))
             return None
-        if sector > self.sectors_per_cylinder:
+        if sector >= self.sectors_per_cylinder:
             logger.warning("Attempt to read sector {} but only {} available".format(
                 sector, self.sectors_per_cylinder))
             return None
@@ -800,6 +935,18 @@ class Hard_Image(Image):
 
         self._file.seek(offset, 0)
         return self._file.read(self._sector_size)
+
+    def write_sector(self, cylinder, sector, data):
+        if len(data) != self._sector_size:
+            raise ValueError("sector data must be {} bytes".format(self._sector_size))
+        if cylinder >= self._header.cyl:
+            raise IndexError("cylinder {} is out of range".format(cylinder))
+        if sector >= self.sectors_per_cylinder:
+            raise IndexError("sector {} is out of range".format(sector))
+        sectors_per_cylinder = self.sectors_per_cylinder
+        sector_number = (cylinder * sectors_per_cylinder) + sector
+        offset = self._track_offset + (sector_number * self._sector_size)
+        self._write_at(offset, data)
 
     def read_track(self, cylinder):
         """
@@ -841,18 +988,17 @@ class Hard_Image(Image):
         }
         return checks
 
-def create_image(fname):
+def create_image(fname, mode='r'):
 
     fmt = determine_format(fname)
-    f = open(fname, 'rb')
 
     if fmt == JV1:
-        return JV1_Image(f)
+        return JV1_Image(fname, mode)
     elif fmt == JV3:
-        return JV3_Image(f)
+        return JV3_Image(filename=fname, mode=mode)
     elif fmt == DMK:
-        return DMK_Image(f)
+        return DMK_Image(fname, mode)
     elif fmt == HARD:
-        return Hard_Image(f)
+        return Hard_Image(fname, mode)
     else:
         return None
